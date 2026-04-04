@@ -15,5 +15,8 @@ azure-mgmt-authorization>=4.0.0
 # Azure Monitor — query Log Analytics for audit logs (last-access + source IPs)
 azure-monitor-query>=1.3.0
 
-# Rich — terminal tables with colour support
+# Anthropic SDK — Claude claude-opus-4-6 with adaptive thinking + tool use
+anthropic>=0.40.0
+
+# Rich — terminal output with colour and Markdown rendering
 rich>=13.7.0

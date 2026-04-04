@@ -1,45 +1,30 @@
 # KeyVault Agent
 
-A Python CLI tool that produces a full operational report for Azure Key Vault
-secrets, keys, and certificates across one or all vaults in a subscription.
+An AI-powered Azure Key Vault security audit tool. Claude (`claude-opus-4-6` with
+adaptive thinking) acts as the analyst — it calls Azure APIs as tools, reasons over
+the results, and produces a structured Markdown security report.
 
 ---
 
-## What It Reports
+## How It Works
 
-### Table 1 — Object Inventory
+Claude orchestrates four tools in sequence, then synthesises a full report:
 
-| Column | Description |
-|---|---|
-| **Vault** | Key Vault name |
-| **Name** | Secret / Key / Certificate name |
-| **Type** | Secret · Key · Certificate |
-| **Enabled** | Whether the object is active |
-| **Expiration Date** | Expiry date (red if expiring within warn threshold) |
-| **Days to Expiry** | Days remaining — red if ≤ threshold (default 30), yellow if ≤ 3× threshold |
-| **Last Accessed** | Last successful Get operation (requires Log Analytics) |
-| **Source IPs** | IPs that performed Get operations (requires Log Analytics) |
+```
+list_key_vaults     ──▶  discover target vaults
+get_vault_objects   ──▶  inventory secrets / keys / certs + expiry dates
+get_vault_access    ──▶  RBAC assignments + vault access policies
+query_audit_logs    ──▶  last-access timestamps + source IPs  (needs --law-id)
+```
 
-Objects are sorted: **expired first**, then by soonest expiry, then never-expiring objects last.
+Each tool call is shown in the terminal as it executes. Claude's final report is
+rendered as Markdown with:
 
-### Table 2 — Access (RBAC & Policies)
-
-| Column | Description |
-|---|---|
-| **Vault** | Key Vault name |
-| **Access Type** | `RBAC` (yellow) or `Access Policy` (blue) |
-| **Principal ID** | Object ID of the user / service principal / group |
-| **Principal Type** | ServicePrincipal · User · Group · etc. |
-| **Role / Permissions** | Role definition name (RBAC) or permission sets (Access Policy) |
-| **Scope** | Scope where the assignment lives (vault / RG / subscription) |
-
-### Summary
-
-Printed below both tables:
-- Total count by type
-- List of expired objects (red)
-- List of objects expiring within the warn window (red)
-- Count of objects with no activity in the audit window (if Log Analytics is configured)
+- **Executive Summary** — counts, top risks
+- **Expiration Status** — 🔴 EXPIRED · ⚠️ EXPIRING SOON · ✅ Healthy
+- **Access Control** — who can access each vault and how
+- **Audit Findings** — last-access times, source IPs, never-accessed objects
+- **Risk Highlights** — specific actionable findings sorted by severity
 
 ---
 
@@ -53,6 +38,13 @@ Python 3.11+ recommended.
 pip install -r requirements.txt
 ```
 
+### API Keys
+
+| Variable | Required | Description |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | **Yes** | Anthropic API key — get one at console.anthropic.com |
+| `AZURE_*` env vars | For SP auth | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` |
+
 ### Azure Permissions
 
 The identity running the agent needs:
@@ -60,27 +52,23 @@ The identity running the agent needs:
 | What | Minimum Role |
 |---|---|
 | List vaults in subscription | `Reader` on subscription |
-| Read secrets / keys / certs | `Key Vault Reader` (RBAC model) or `List` permission in access policy |
-| Read RBAC assignments | `Reader` or `User Access Administrator` on vault |
+| Read secrets / keys / certs | `Key Vault Reader` (RBAC) or `List` in access policy |
+| Read RBAC assignments | `Reader` on vault |
 | Read vault access policies | `Reader` on vault resource |
 | Query Log Analytics | `Log Analytics Reader` on the workspace |
 
-### Log Analytics (optional but recommended)
+### Log Analytics (optional, recommended)
 
-For **Last Accessed** and **Source IPs** columns, Key Vault diagnostic logs must
-flow to a Log Analytics workspace.  The existing `keyVault` Terraform module in
-this repository supports this via `enable_diagnostic_settings = true` and the
-`law_id` variable.
-
-The agent queries the `AzureDiagnostics` table for `SecretGet`, `KeyGet`, and
-`CertificateGet` operations with `ResultType == "Success"`.
+For **Last Accessed** and **Source IPs**, Key Vault diagnostic logs must flow to
+a Log Analytics workspace. The `keyVault` Terraform module in this repository
+enables this with `enable_diagnostic_settings = true` + `law_id`.
 
 ---
 
 ## Authentication
 
-The agent uses [`DefaultAzureCredential`](https://learn.microsoft.com/en-us/python/api/azure-identity/azure.identity.defaultazurecredential),
-which tries the following in order:
+Uses [`DefaultAzureCredential`](https://learn.microsoft.com/en-us/python/api/azure-identity/azure.identity.defaultazurecredential)
+in this priority order:
 
 1. **Environment variables** — `AZURE_TENANT_ID` + `AZURE_CLIENT_ID` + `AZURE_CLIENT_SECRET`
 2. **Workload Identity** (AKS with federated credentials)
@@ -92,6 +80,8 @@ which tries the following in order:
 ## Usage
 
 ```bash
+export ANTHROPIC_API_KEY=sk-ant-...
+
 python agent.py --subscription-id <SUBSCRIPTION_ID> [options]
 ```
 
@@ -101,65 +91,100 @@ python agent.py --subscription-id <SUBSCRIPTION_ID> [options]
 |---|---|---|---|
 | `--subscription-id` | Yes | — | Azure Subscription ID |
 | `--vault-name` | No | all vaults | Target a single Key Vault by name |
-| `--resource-group` | No | — | Resource group of `--vault-name` (speeds up lookup) |
-| `--law-id` | No | — | Log Analytics Workspace ID (GUID) — enables last-access + source-IP |
-| `--days` | No | `30` | Days of audit history to query from Log Analytics |
-| `--expiry-warn-days` | No | `30` | Highlight objects expiring within N days in red |
+| `--law-id` | No | — | Log Analytics Workspace ID (GUID) |
+| `--days` | No | `30` | Days of audit history to query |
+| `--expiry-warn-days` | No | `30` | Flag objects expiring within N days |
 
 ### Examples
 
 ```bash
-# Scan all vaults in a subscription (no audit data)
+# Scan all vaults in a subscription
 python agent.py --subscription-id 00000000-0000-0000-0000-000000000000
 
 # Scan a single vault
-python agent.py --subscription-id 00000000-... \
-                --vault-name my-keyvault \
-                --resource-group rg-security-prod
+python agent.py --subscription-id 00000000-... --vault-name my-keyvault
 
-# Full report with audit logs (last-access + source IPs)
+# Full audit with Log Analytics (last-access + source IPs)
 python agent.py --subscription-id 00000000-... \
                 --law-id  11111111-0000-0000-0000-000000000000 \
                 --days    30
 
-# Custom expiry warning (60 days instead of default 30)
+# Warn 60 days before expiry
 python agent.py --subscription-id 00000000-... --expiry-warn-days 60
 
-# Using a service principal
-export AZURE_TENANT_ID=<tenant-id>
-export AZURE_CLIENT_ID=<client-id>
-export AZURE_CLIENT_SECRET=<client-secret>
+# Service principal auth
+export AZURE_TENANT_ID=...
+export AZURE_CLIENT_ID=...
+export AZURE_CLIENT_SECRET=...
 python agent.py --subscription-id 00000000-...
 ```
 
 ---
 
-## Colour Guide
+## Sample Output
 
-| Colour | Meaning |
-|---|---|
-| Red (expiry) | Object is expired OR expiring within `--expiry-warn-days` |
-| Yellow (expiry) | Expiring within 3× `--expiry-warn-days` |
-| Green (expiry) | Well within expiry window |
-| Yellow (access) | RBAC role assignment |
-| Blue (access) | Vault access policy |
+```
+  Subscription    : 00000000-0000-0000-0000-000000000000
+  Vault filter    : (all vaults)
+  Audit history   : 30 days  (LAW: 11111111-...)
+  Expiry warning  : ≤ 30 days
+
+──────────── Key Vault Agent — Claude-powered ────────────
+
+  → list_key_vaults {}
+  → get_vault_objects {"vault_name":"prod-vault","vault_url":"https://..."}
+  → get_vault_access  {"vault_id":"/subscriptions/...","vault_name":"prod-vault","resource_group":"rg-prod"}
+  → query_audit_logs  {"vault_names":["prod-vault"]}
+
+## Executive Summary
+Scanned **1 vault** containing **12 objects** (6 secrets, 3 keys, 3 certificates).
+
+**Key risks:**
+- 🔴 1 certificate (`tls-wildcard`) expired 12 days ago
+- ⚠️ 2 secrets expire within 30 days
+- 3 principals have Owner-level access on the vault
+- `db-readonly-secret` has not been accessed in 30 days
+
+## Expiration Status
+### prod-vault
+
+| Name              | Type        | Expires    | Days Left | Status         |
+|-------------------|-------------|------------|-----------|----------------|
+| tls-wildcard      | Certificate | 2024-03-01 | -12       | 🔴 EXPIRED     |
+| api-key-primary   | Secret      | 2024-04-10 | 18        | ⚠️ EXPIRING SOON |
+| ...
+```
 
 ---
 
-## Architecture Notes
+## Architecture
 
-- **Vault-level access only** — Azure Key Vault RBAC can be scoped to individual
-  objects (secrets/keys/certs), but access policies cannot.  The agent reports
-  all effective assignments at the vault scope and above.  For object-level RBAC,
-  enable `enable_rbac_authorization = true` on the vault (set in the `keyVault`
-  module) — object-level assignments will then appear in the access table with a
-  more specific scope.
+### Tools Claude Calls
 
-- **Audit logs require diagnostic settings** — The `keyVault` Terraform module in
-  this repository provisions `azurerm_monitor_diagnostic_setting` automatically
-  when `enable_diagnostic_settings = true`.  Without logs in Log Analytics the
-  Last Accessed and Source IPs columns show `N/A (no --law-id)`.
+| Tool | Azure API Used | Data Returned |
+|---|---|---|
+| `list_key_vaults` | `KeyVaultManagementClient.vaults.list()` | Vault names, IDs, URIs, resource groups |
+| `get_vault_objects` | `SecretClient`, `KeyClient`, `CertificateClient` | Name, type, enabled, expiry date, days to expiry |
+| `get_vault_access` | `AuthorizationManagementClient` + `KeyVaultManagementClient` | RBAC assignments + access policies |
+| `query_audit_logs` | `LogsQueryClient` → `AzureDiagnostics` KQL | Last access time, access count, source IPs |
 
-- **Rate limiting** — Role definition lookups are cached in-process.  For large
-  subscriptions with many vaults, RBAC list calls may be throttled; the agent
-  will print a warning and continue.
+### Why Claude Instead of a Script?
+
+A plain Python script produces fixed tables. Claude adds:
+- **Correlation** — "the certificate expiring in 5 days is accessed from 3 external IPs"
+- **Context** — distinguishes broad `Owner` RBAC from scoped `Key Vault Secrets User`
+- **Prioritisation** — ranks findings by actual risk, not just column order
+- **Natural language** — report readable by engineers and managers alike
+- **Adaptive thinking** — Claude decides how much reasoning to apply per vault
+
+### Audit Log Prerequisite
+
+`query_audit_logs` requires Key Vault diagnostic settings routing `AuditEvent`
+logs to Log Analytics. The `keyVault` Terraform module in this repository
+provisions `azurerm_monitor_diagnostic_setting` automatically when
+`enable_diagnostic_settings = true`.
+
+### Safety Cap
+
+The agent loop is capped at 20 turns (`max_iterations = 20`) to prevent runaway
+execution in edge cases.
